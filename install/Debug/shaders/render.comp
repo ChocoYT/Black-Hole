@@ -1,0 +1,195 @@
+#version 460 core
+
+// Constants
+#define G 0.06674
+#define C 1.0
+#define MIN_STEP_SIZE 0.0001
+#define MAX_STEPS 5000
+#define DISC_HALF_THICKNESS 0.05
+#define DISC_MAX_RADIUS 20.0
+
+layout (local_size_x = 16, local_size_y = 16) in;
+layout (rgba32f, binding = 0) uniform image2D destTex;
+
+// Uniforms
+uniform vec3 cameraPosition;
+uniform vec3 cameraFront;
+uniform vec3 cameraUp;
+uniform vec3 cameraRight;
+
+uniform float aspect;
+uniform float FOV;
+uniform float NEAR;
+uniform float FAR;
+
+// Structures
+struct Body {
+    vec3 position;
+    float radius;
+    float mass;
+    float rs;
+};
+
+struct State {
+    vec3 pos;
+    vec3 dir;
+};
+
+struct Derivative {
+    vec3 dpos;
+    vec3 ddir;
+};
+
+// Helpers
+bool pointIntersectsDisc(vec3 P, Body body) {
+    vec2 horizontalOffset = P.xz - body.position.xz;
+    float radialDist2 = dot(horizontalOffset, horizontalOffset);
+    float verticalDist = abs(P.y - body.position.y);
+    return (radialDist2 <= DISC_MAX_RADIUS * DISC_MAX_RADIUS) &&
+           (verticalDist <= DISC_HALF_THICKNESS);
+}
+
+Derivative geodesicFunction(Body body, vec3 pos, vec3 dir) {
+    vec3 relPos = pos - body.position;
+    float r = length(relPos);
+    Derivative z;
+    if (r < 1e-6) {
+        z.dpos = dir * C;
+        z.ddir = vec3(0.0);
+        return z;
+    }
+    vec3 radial = relPos / r;
+
+    // Newtonian-like inward acceleration
+    float accel = (G * body.mass) / (r * r);
+    vec3 ddir = -accel * radial;
+
+    z.dpos = dir * C;
+    z.ddir = ddir;
+    return z;
+}
+
+State integrateRK4(Body body, State state, float step, float rs) {
+    Derivative k1 = geodesicFunction(body, state.pos, state.dir);
+    
+    State temp2;
+    temp2.pos = state.pos + k1.dpos * (step * 0.5);
+    temp2.dir = state.dir + k1.ddir * (step * 0.5);
+    Derivative k2 = geodesicFunction(body, temp2.pos, temp2.dir);
+    
+    State temp3;
+    temp3.pos = state.pos + k2.dpos * (step * 0.5);
+    temp3.dir = state.dir + k2.ddir * (step * 0.5);
+    Derivative k3 = geodesicFunction(body, temp3.pos, temp3.dir);
+    
+    State temp4;
+    temp4.pos = state.pos + k3.dpos * step;
+    temp4.dir = state.dir + k3.ddir * step;
+    Derivative k4 = geodesicFunction(body, temp4.pos, temp4.dir);
+    
+    State newState;
+    newState.pos = state.pos + (k1.dpos + 2.0 * k2.dpos + 2.0 * k3.dpos + k4.dpos) * (step / 6.0);
+    
+    vec3 nextDir = state.dir + (k1.ddir + 2.0 * k2.ddir + 2.0 * k3.ddir + k4.ddir) * (step / 6.0);
+    newState.dir = normalize(nextDir);
+    
+    return newState;
+}
+
+// Main
+void main() {
+    ivec2 pixelCoords = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(destTex);
+    if (pixelCoords.x >= size.x || pixelCoords.y >= size.y) return;
+
+    vec2 uv = (vec2(pixelCoords) / vec2(size)) * 2.0 - 1.0;
+    float tanFov = tan(FOV * 0.5);
+
+    // Ray Direction
+    vec3 initialRayDir = normalize(
+        cameraFront +
+        (uv.x * aspect) * tanFov * cameraRight +
+        uv.y            * tanFov * cameraUp
+    );
+    
+    // Black Hole
+    Body body;
+    body.position = vec3(0.0);
+    body.radius = 10.0;
+    body.mass = 15.0;
+    body.rs = 2.0 * G * body.mass / (C * C);
+
+    // Ray State
+    State rayState;
+    rayState.pos = cameraPosition + initialRayDir * NEAR;
+    rayState.dir = initialRayDir;
+
+    vec3 color = vec3(0.0);
+    
+    for (int i = 0; i < MAX_STEPS; i++) {
+        vec3 relPos = rayState.pos - body.position;
+        float r = length(relPos);
+        
+        // Termination
+        if (r < body.rs * 0.999) {
+            break;
+        }
+        if (r > FAR) {
+            break; 
+        }
+
+        // Smaller Steps near Singularity
+        float stepSize = max(MIN_STEP_SIZE, r * 0.005);
+        
+        // Integration Step
+        rayState = integrateRK4(body, rayState, stepSize, body.rs);
+        r = length(rayState.pos); // Re-calculate radius after move
+        
+        // Disc Intersection
+        if (r <= DISC_MAX_RADIUS && pointIntersectsDisc(rayState.pos, body)) {
+            // Gravitational Redshift
+            float redshift = sqrt(1.0 - body.rs / r); 
+            
+            // Keplerian Orbital Velocity
+            float orbitVel = sqrt(G * body.mass / r);
+
+            // Disc Velocity
+            vec3 discVel = vec3(- (rayState.pos.z - body.position.z), 0.0, (rayState.pos.x - body.position.x));
+            discVel = normalize(discVel) * orbitVel;
+
+            vec3 toCamera = normalize(cameraPosition - rayState.pos);
+
+            // Relativistic Doppler Factor
+            float doppler = dot(discVel, toCamera);
+            float dopplerFactor = mix(0.7, 1.3, clamp(0.5 + 0.5 * doppler, 0.0, 1.0));
+
+            // Radial Factor
+            float radialFactor = smoothstep(body.rs, DISC_MAX_RADIUS, r);
+
+            // Base Color Calculation
+            vec3 a = vec3(1.0, 1.0, 1.0); // Inner White
+            vec3 b = vec3(1.0, 0.8, 0.5); // Yellow
+            vec3 c = vec3(1.0, 0.5, 0.0); // Orange
+            vec3 d = vec3(0.0, 0.0, 0.0); // Outer Fade
+
+            vec3 discBaseColor;
+            if (radialFactor < 0.33) {
+                float t = radialFactor / 0.33;
+                discBaseColor = mix(a, b, t);
+            } else if (radialFactor < 0.66) {
+                float t = (radialFactor - 0.33) / 0.33;
+                discBaseColor = mix(b, c, t);
+            } else {
+                float t = (radialFactor - 0.66) / 0.34;
+                discBaseColor = mix(c, d, t);
+            }
+
+            vec3 finalDiscColor = discBaseColor * redshift * dopplerFactor;
+
+            color = finalDiscColor;
+            break;
+        }
+    }
+
+    imageStore(destTex, pixelCoords, vec4(color, 1.0));
+}
